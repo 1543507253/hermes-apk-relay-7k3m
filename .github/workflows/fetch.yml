@@ -12,11 +12,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Fetch and verify official Hermes APK
-        run: python3 -u fetch_and_verify.py > run_log.txt 2>&1; echo "EXIT_CODE=$?"; tail -n 60 run_log.txt
+        run: |
+          set +e
+          mkdir -p out
+          python3 -u fetch_and_verify.py > out/run_log.txt 2>&1
+          echo "PY_EXIT=$?" >> out/run_log.txt
+          ls -la out
+          exit 0
       - name: Publish to Release
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp run_log.txt out/run_log.txt || true
-          gh release create apkout ./out/* --title "Hermes APK Relay" --notes "Temporary relay output" || gh release upload apkout ./out/* --clobber
+          gh release create apkout ./out/* --title "Hermes APK Relay" --notes "Relay output" || gh release upload apkout ./out/* --clobber
