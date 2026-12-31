@@ -1,28 +1,16 @@
-name: fetch-hermes
+name: cleanup-relay
 on:
   push:
     branches: [main]
 permissions:
   contents: write
 jobs:
-  fetch:
+  clean:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Fetch and verify official Hermes APK
-        run: |
-          set +e
-          mkdir -p out
-          python3 -u fetch_and_verify.py > out/run_log.txt 2>&1
-          echo "PY_EXIT=$?" >> out/run_log.txt
-          ls -la out
-          exit 0
-      - name: Publish to Release
-        if: always()
+      - name: Delete relay release and tag
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete apkout -y --cleanup-tag || true
-          gh release create apkout ./out/* --title "Hermes APK Relay" --notes "Relay output"
+          echo "relay release cleanup done"
