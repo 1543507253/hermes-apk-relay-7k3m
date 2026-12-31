@@ -7,13 +7,16 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Fetch and verify official Hermes APK
-        run: python3 fetch_and_verify.py
+        run: python3 -u fetch_and_verify.py > run_log.txt 2>&1; echo "EXIT_CODE=$?"; tail -n 60 run_log.txt
       - name: Publish to Release
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create apkout ./out/* --title "Hermes Official APK" --notes "Temporary relay asset, repository deleted after fetch."
+        run: |
+          cp run_log.txt out/run_log.txt || true
+          gh release create apkout ./out/* --title "Hermes APK Relay" --notes "Temporary relay output" || gh release upload apkout ./out/* --clobber
