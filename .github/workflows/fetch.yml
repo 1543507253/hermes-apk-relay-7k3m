@@ -24,4 +24,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create apkout ./out/* --title "Hermes APK Relay" --notes "Relay output" || gh release upload apkout ./out/* --clobber
+          gh release delete apkout -y --cleanup-tag || true
+          gh release create apkout ./out/* --title "Hermes APK Relay" --notes "Relay output"
