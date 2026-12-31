@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 import os, sys, glob, json, zipfile, hashlib, subprocess, shutil, re
-import urllib.request, urllib.parse, http.cookiejar, ssl
 
 PKG = "ai.nousresearch.hermes.mobile"
 CERT_SHA1 = "7662f7d32a88c4a73698d170321d64c842ec56b4"
 APKPURE_101_SHA256 = "9e197e76303449f31f54eeaed6473848e9fafecfc5b9418abbdf655accfa7143"
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-for d in ["work", "work/gp_play", "work/gp_pure", "work/gp_pure64", "out"]:
+os.makedirs("out", exist_ok=True)
+for d in ["ap_out_default", "ap_out_arm64"]:
     os.makedirs(d, exist_ok=True)
 
 def log(*a):
@@ -15,18 +14,9 @@ def log(*a):
 
 def run(cmd, timeout=120):
     log("EXEC:", " ".join(str(x) for x in cmd))
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        if r.stdout:
-            log("STDOUT:", r.stdout[-3000:])
-        if r.stderr:
-            log("STDERR:", r.stderr[-2000:])
-        return r
-    except Exception as e:
-        log("run exception:", str(e)[:200])
-        class R: pass
-        rr = R(); rr.returncode = -99; rr.stdout = ""; rr.stderr = str(e)
-        return rr
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    log("rc=", r.returncode, "stdout=", r.stdout[-2000:], "stderr=", r.stderr[-1500:])
+    return r
 
 def sha256_file(p):
     h = hashlib.sha256()
@@ -47,14 +37,7 @@ def is_apk(p):
     except Exception:
         return False
 
-found = []
-split_sets = []
-checked_set = set()
-
 def check_apk(p):
-    ap = os.path.abspath(p)
-    if ap in checked_set and not is_apk(p):
-        return None
     if not is_apk(p):
         return None
     h = sha256_file(p)
@@ -67,8 +50,11 @@ def check_apk(p):
         info["pkg"] = m.group(1) if m else None
         info["versionCode"] = int(m.group(2)) if m and m.group(2).isdigit() else 0
         info["versionName"] = m.group(3) if m else "unknown"
+        m_split = re.search(r"split:\x27([^\x27]+)\x27", r.stdout)
+        info["split_name"] = m_split.group(1) if m_split else None
     else:
         info["pkg"] = None
+        info["split_name"] = None
     if APKSIGNER:
         r = subprocess.run([APKSIGNER, "verify", "--print-certs", p], capture_output=True, text=True)
         info["apksigner_rc"] = r.returncode
@@ -79,197 +65,130 @@ def check_apk(p):
     else:
         info["cert_match"] = False
         info["apksigner_rc"] = -1
-    checked_set.add(ap)
-    log("APK_CHECK", os.path.basename(p), "pkg=", info.get("pkg"), "ver=", info.get("versionName"), info.get("versionCode"), "cert_ok=", info.get("cert_match"), "sha256=", h[:16])
+    log("APK_CHECK", p, "pkg=", info.get("pkg"), "ver=", info.get("versionName"), info.get("versionCode"),
+        "split=", info.get("split_name"), "cert_ok=", info.get("cert_match"), "size=", info.get("size"), "sha256=", h[:16])
     if info.get("pkg") == PKG and info.get("cert_match") and info.get("apksigner_rc") == 0:
         return info
     return None
 
-def collect_from_dir(d, tag):
-    all_apks = sorted(glob.glob(d + "/**/*.apk", recursive=True), key=os.path.getmtime)
-    log("COLLECT", tag, "total_apks=", len(all_apks), [os.path.basename(x) for x in all_apks])
-    bydir = {}
-    for a in all_apks:
-        bydir.setdefault(os.path.dirname(a), []).append(a)
-    for dname, files in bydir.items():
-        files.sort(key=os.path.getmtime)
-        batches = []
+def snapshot():
+    s = {}
+    for root, dirs, files in os.walk("."):
+        if "/.git" in root or root.startswith("./.git") or "/out" in root or root.startswith("./out"):
+            continue
         for f in files:
-            if not batches or os.path.getmtime(f) - os.path.getmtime(batches[-1][-1]) > 60:
-                batches.append([f])
-            else:
-                batches[-1] = [g for g in batches[-1] if os.path.basename(g) != os.path.basename(f)]
-                batches[-1].append(f)
-        for b in batches:
-            valid = []
-            for x in b:
-                info = check_apk(x)
-                if info:
-                    valid.append((x, info))
-            if not valid:
+            p = os.path.join(root, f)
+            if p.endswith("apkeep_bin"):
                 continue
-            non_split = [(x, info) for x, info in valid if "split_" not in os.path.basename(x).lower()]
-            if len(valid) == 1 and non_split:
-                found.append(non_split[0][1])
+            try:
+                s[os.path.abspath(p)] = os.path.getsize(p)
+            except Exception:
+                pass
+    return s
+
+run(["curl", "-sSL", "--max-time", "45", "-o", "apkeep_bin", "https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu"])
+os.chmod("apkeep_bin", 0o755)
+
+before = snapshot()
+log("BEFORE_FILE_COUNT=", len(before))
+
+run(["./apkeep_bin", "-a", PKG, "-d", "apk-pure", "-o", "acknowledge_dangers=true", "ap_out_default"], timeout=120)
+
+after1 = snapshot()
+new1 = sorted([p for p in after1 if p not in before or after1[p] != before.get(p)], key=lambda p: after1[p])
+log("SNAPSHOT_NEW_FILES after default:", json.dumps([(p, after1[p]) for p in new1], ensure_ascii=False))
+ls_out = subprocess.run(["find", ".", "-path", "./.git", "-prune", "-o", "-type", "f", "-print"], capture_output=True, text=True).stdout
+log("ALL_FILES_IN_WORKSPACE:\n" + ls_out)
+
+verified_singles = []
+verified_split_groups = []
+container_files = []
+
+def analyze_files(file_list):
+    for p in file_list:
+        if not os.path.isfile(p):
+            continue
+        sz = os.path.getsize(p)
+        if sz < 50000:
+            continue
+        with open(p, "rb") as fh:
+            head = fh.read(4)
+        log("ANALYZE_FILE:", p, "size=", sz, "head=", head)
+        info = check_apk(p)
+        if info:
+            d = os.path.dirname(p)
+            siblings = [f for f in os.listdir(d) if os.path.join(d, f) != p and os.path.isfile(os.path.join(d, f))]
+            log("   siblings of apk:", siblings[:20])
+            if info.get("split_name") is None and info["size"] > 10 * 1024 * 1024:
+                verified_singles.append(info)
             else:
-                split_sets.append((tag, [x for x, _ in valid]))
+                verified_split_groups.append(info)
+            continue
+        if zipfile.is_zipfile(p):
+            exdir = p + "_extracted"
+            os.makedirs(exdir, exist_ok=True)
+            try:
+                with zipfile.ZipFile(p) as z:
+                    z.extractall(exdir)
+                    inner = [os.path.join(exdir, n) for n in z.namelist() if n.lower().endswith(".apk")]
+                log("XAPK_CONTAINER", p, "inner_apks=", [(os.path.basename(x), os.path.getsize(x)) for x in inner])
+                container_files.append((p, inner))
+            except Exception as e:
+                log("zip extract err:", str(e)[:100])
 
-def try_collect_single_file(p, tag):
-    info = check_apk(p)
-    if info:
-        found.append(info)
-        log("SINGLE_CANDIDATE_OK:", tag, p)
-        return True
-    return False
+analyze_files(new1)
 
-def save_and_exit():
-    if not found:
-        return False
-    found.sort(key=lambda x: (1 if x.get("exact_match_apkpure_sha256") else 0, x.get("versionCode", 0)), reverse=True)
-    best = found[0]
+if verified_singles:
+    verified_singles.sort(key=lambda x: (1 if x.get("exact_match_apkpure_sha256") else 0, x.get("versionCode", 0)), reverse=True)
+    best = verified_singles[0]
     dst = "out/Hermes-Agent-" + str(best["versionName"]) + "-" + str(best["versionCode"]) + "-official.apk"
     shutil.copy2(best["path"], dst)
     with open("out/report.json", "w") as f:
-        json.dump({"mode": "standalone_apk", "selected": dst, "verified_apks": found}, f, indent=2, ensure_ascii=False)
-    log("SUCCESS_STANDALONE ->", dst)
-    return True
-
-log("=== Stage 0: apkeep download ===")
-subprocess.run(["curl", "-sSL", "--max-time", "45", "-o", "work/apkeep", "https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu"])
-if os.path.exists("work/apkeep"):
-    os.chmod("work/apkeep", 0o755)
-
-log("=== Stage 1a: apkeep -d apk-pure (default arch) ===")
-run(["./work/apkeep", "-a", PKG, "-d", "apk-pure", "-o", "acknowledge_dangers=true", "work/gp_pure/"], timeout=180)
-collect_from_dir("work/gp_pure", "gp_pure_default")
-if save_and_exit():
+        json.dump({"mode": "standalone_apk", "selected": dst, "apk_info": best, "all_candidates": verified_singles + verified_split_groups}, f, indent=2, ensure_ascii=False)
+    log("DONE_STANDALONE ->", dst)
     sys.exit(0)
 
-log("=== Stage 1b: apkeep -d apk-pure (arm64-v8a) ===")
-run(["./work/apkeep", "-a", PKG, "-d", "apk-pure", "-o", "acknowledge_dangers=true,arch=arm64-v8a", "work/gp_pure64/"], timeout=180)
-collect_from_dir("work/gp_pure64", "gp_pure_arm64")
-if save_and_exit():
-    sys.exit(0)
+for cp, inner in container_files:
+    if len(inner) == 1:
+        info = check_apk(inner[0])
+        if info:
+            dst = "out/Hermes-Agent-" + str(info["versionName"]) + "-" + str(info["versionCode"]) + "-official.apk"
+            shutil.copy2(info["path"], dst)
+            with open("out/report.json", "w") as f:
+                json.dump({"mode": "single_apk_extracted_from_container", "container": cp, "selected": dst, "apk_info": info}, f, indent=2, ensure_ascii=False)
+            log("DONE_SINGLE_FROM_CONTAINER ->", dst)
+            sys.exit(0)
 
-run(["./work/apkeep", "-l", "-a", PKG, "-d", "apk-pure"], timeout=30)
-
-log("=== Stage 2: evozi HTTP API ===")
-try:
-    cj = http.cookiejar.CookieJar()
-    ctx_ssl = ssl._create_unverified_context()
-    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj), urllib.request.HTTPSHandler(context=ctx_ssl))
-    opener.addheaders = [("User-Agent", UA), ("Accept-Language", "en-US,en;q=0.9")]
-    html = opener.open("https://apps.evozi.com/apk-downloader/?id=" + PKG, timeout=30).read().decode("utf-8", "ignore")
-    log("evozi page html len=", len(html))
-    key_lines = [ln.strip() for ln in html.splitlines() if ("forceRefetch" in ln or "token" in ln.lower()) and len(ln) < 1500]
-    log("evozi key js lines:", json.dumps(key_lines[:15], ensure_ascii=False)[:3500])
-
-    posts_tried = []
-    for line in html.split("\n"):
-        if "$('#forceRefetch').is(':checked')}" in line:
-            try:
-                parts = line.split(":")
-                epoch_key = parts[0].replace(" ", "").split("{")[1]
-                epoch = parts[1].replace(" ", "").split(",")[0]
-                id_key = parts[1].replace(" ", "").split(",")[1]
-                token_key = parts[2].replace(" ", "").split(",")[1]
-                token_var = parts[3].replace(" ", "").split(",")[0]
-                m = re.findall(re.escape(token_var) + r"\s*=\s*'([^']+)'", html)
-                if m:
-                    posts_tried.append(("modeA", {epoch_key: epoch, id_key: PKG, token_key: m[0]}))
-            except Exception as e:
-                log("modeA parse err:", str(e)[:120])
-
-    if not posts_tried:
-        m_obj = re.findall(r"data\s*:\s*\{([^}]{5,300})\}", html)
-        log("data objects found:", m_obj[:8])
-        tok_candidates = re.findall(r"['\"]([0-9a-f]{32,64})['\"]", html)
-        log("hex token candidates count:", len(tok_candidates))
-        m_ts = re.findall(r"(\w+)\s*:\s*Math\.floor\(Date\.now\(\)\s*/\s*1000\)", html)
-        log("m_ts keys:", m_ts[:10])
-        idx = html.find("forceRefetch")
-        if idx >= 0:
-            snippet = html[max(0, idx-1500):idx+500]
-            log("forceRefetch snippet:", snippet[-1200:])
-            for ts_k in (m_ts or ["t", "time"]):
-                for tk in tok_candidates[:3]:
-                    for idk in ["id", "app_id", "package"]:
-                        for tokk in ["token", "tk", "t"]:
-                            if tokk != ts_k and idk != ts_k and tokk != idk:
-                                posts_tried.append(("modeB", {ts_k: str(int(__import__("time").time())), idk: PKG, tokk: tk}))
-
-    got_url = None
-    for mode_tag, data in posts_tried[:15]:
-        try:
-            body = urllib.parse.urlencode(data).encode("utf-8")
-            req = urllib.request.Request("https://api-apk.evozi.com/download", data=body, method="POST")
-            req.add_header("User-Agent", UA)
-            req.add_header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-            req.add_header("Origin", "https://apps.evozi.com")
-            req.add_header("Referer", "https://apps.evozi.com/apk-downloader/?id=" + PKG)
-            req.add_header("X-Requested-With", "XMLHttpRequest")
-            resp = opener.open(req, timeout=25)
-            txt = resp.read().decode("utf-8", "ignore")
-            log("evozi POST", mode_tag, "status=", resp.status, "resp=", txt[:500])
-            j = json.loads(txt)
-            if isinstance(j, dict) and j.get("url"):
-                u = j["url"].replace("\\", "")
-                if u.startswith("//"):
-                    u = "https:" + u
-                elif not u.startswith("http"):
-                    u = "https://api-apk.evozi.com" + u if u.startswith("/") else u
-                got_url = u
-                log("EVOZI_GOT_URL ->", got_url)
-                break
-        except Exception as e:
-            log("evozi POST err", mode_tag, str(e)[:150])
-
-    if got_url:
-        dest = "work/evozi_http_dl.apk"
-        run(["curl", "-fL", "--max-time", "120", "-A", UA, "-e", "https://apps.evozi.com/apk-downloader/", "-o", dest, got_url], timeout=130)
-        if os.path.exists(dest) and os.path.getsize(dest) > 10000:
-            try_collect_single_file(dest, "evozi_http")
-            if save_and_exit():
-                sys.exit(0)
-            if zipfile.is_zipfile(dest):
-                exdir = "work/evozi_http_ex"
-                os.makedirs(exdir, exist_ok=True)
-                with zipfile.ZipFile(dest) as z:
-                    z.extractall(exdir)
-                collect_from_dir(exdir, "evozi_http_zip")
-                if save_and_exit():
-                    sys.exit(0)
-except Exception as e:
-    log("evozi http stage err:", str(e)[:200])
-
-log("=== Stage 3: browser flow 2 ===")
-run(["pip", "install", "-q", "--break-system-packages", "playwright"], timeout=120)
-run(["python3", "-u", "browser_pw.py"], timeout=240)
-for p in sorted(glob.glob("work/browser_dl/**/*", recursive=True)):
-    if os.path.isfile(p):
-        try_collect_single_file(p, "browser_dl")
-        if not is_apk(p) and zipfile.is_zipfile(p):
-            exdir = p + "_ex"
-            os.makedirs(exdir, exist_ok=True)
-            with zipfile.ZipFile(p) as z:
-                z.extractall(exdir)
-            collect_from_dir(exdir, "browser_ex")
-if save_and_exit():
-    sys.exit(0)
-
-log("=== Stage 4: split fallback ===")
-if split_sets:
-    best_grp = split_sets[0][1]
-    zp = "out/Hermes-Agent-split-bundle.zip"
+if container_files:
+    cp, inner = sorted(container_files, key=lambda t: len(t[1]))[0]
+    all_info = [check_apk(x) for x in inner]
+    all_info = [x for x in all_info if x]
+    xapk_dst = "out/Hermes-Agent-1.0.1-official.xapk"
+    if cp.endswith(".xapk") or zipfile.is_zipfile(cp):
+        shutil.copy2(cp, xapk_dst)
+    zp = "out/Hermes-Agent-1.0.1-splits.zip"
     with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
-        for a in best_grp:
-            z.write(a, os.path.basename(a))
+        for x in inner:
+            z.write(x, os.path.basename(x))
     with open("out/report.json", "w") as f:
-        json.dump({"mode": "split_apks_zip", "source_group": split_sets[0][0], "files": [os.path.basename(a) for a in best_grp]}, f, indent=2, ensure_ascii=False)
-    log("OUTPUT_SPLIT_ZIP ->", zp, "files=", [os.path.basename(a) for a in best_grp])
+        json.dump({"mode": "xapk_or_splits", "xapk_file": xapk_dst if os.path.exists(xapk_dst) else None, "zip_file": zp, "inner_verified": all_info}, f, indent=2, ensure_ascii=False)
+    log("DONE_XAPK_OR_SPLITS files_count=", len(inner))
+    sys.exit(0)
+
+run(["./apkeep_bin", "-a", PKG, "-d", "apk-pure", "-o", "acknowledge_dangers=true,arch=arm64-v8a", "ap_out_arm64"], timeout=120)
+after2 = snapshot()
+new2 = sorted([p for p in after2 if p not in after1 or after2[p] != after1.get(p)], key=lambda p: after2[p])
+log("SNAPSHOT_NEW_FILES after arm64:", json.dumps([(p, after2[p]) for p in new2], ensure_ascii=False))
+analyze_files(new2)
+if verified_singles:
+    best = verified_singles[0]
+    dst = "out/Hermes-Agent-" + str(best["versionName"]) + "-" + str(best["versionCode"]) + "-official.apk"
+    shutil.copy2(best["path"], dst)
+    with open("out/report.json", "w") as f:
+        json.dump({"mode": "standalone_apk_arm64_run", "selected": dst, "apk_info": best}, f, indent=2, ensure_ascii=False)
     sys.exit(0)
 
 with open("out/report.json", "w") as f:
-    json.dump({"error": "all channels exhausted v4"}, f, indent=2)
-log("ALL_CHANNELS_FAILED")
+    json.dump({"error": "apkeep reported success but no verified files found"}, f, indent=2)
+log("NO_VERIFIED_FILES")
 sys.exit(1)
