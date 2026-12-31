@@ -12,5 +12,5 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release delete apkout -y --cleanup-tag || true
-          echo "relay release cleanup done"
+          gh release delete apkout -R 1543507253/hermes-apk-relay-7k3m -y --cleanup-tag
+          echo "DONE_DELETE_OK"
